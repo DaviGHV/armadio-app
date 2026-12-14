@@ -8,6 +8,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -15,6 +16,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Controlla i file
+        run: test -f index.html || (echo "Manca index.html nella pagina principale del repository" && exit 1)
+      - name: Chiave di firma fissa
+        run: |
+          if [ ! -f armadio.jks ]; then
+            keytool -genkeypair -keystore armadio.jks -alias armadio -keyalg RSA -keysize 2048 -validity 10000 -storepass armadio123 -keypass armadio123 -dname "CN=Armadio"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add armadio.jks
+            git commit -m "Chiave di firma dell'app"
+            git push
+          fi
       - name: Prepara il progetto
         run: |
           cat > settings.gradle <<'XEOFX'
@@ -36,9 +49,18 @@ jobs:
                   applicationId 'it.armadio.app'
                   minSdk 29
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+                  versionName '2.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
               }
+              signingConfigs {
+                  fixed {
+                      storeFile file('../armadio.jks')
+                      storePassword 'armadio123'
+                      keyAlias 'armadio'
+                      keyPassword 'armadio123'
+                  }
+              }
+              buildTypes { debug { signingConfig signingConfigs.fixed } }
               compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
           }
           XEOFX
@@ -67,12 +89,6 @@ jobs:
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
-                      <intent-filter>
-                          <action android:name="android.intent.action.VIEW" />
-                          <category android:name="android.intent.category.DEFAULT" />
-                          <category android:name="android.intent.category.BROWSABLE" />
-                          <data android:scheme="https" android:host="claude.ai" android:pathPrefix="/magic-link" />
-                      </intent-filter>
                   </activity>
               </application>
           </manifest>
@@ -82,203 +98,147 @@ jobs:
           package it.armadio.app;
 
           import android.app.Activity;
-          import android.content.ClipData;
-          import android.content.ClipboardManager;
           import android.content.ContentValues;
-          import android.content.Context;
           import android.content.Intent;
-          import android.graphics.Color;
-          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Bundle;
           import android.provider.MediaStore;
           import android.util.Base64;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.webkit.CookieManager;
-          import android.webkit.DownloadListener;
+          import android.webkit.JavascriptInterface;
           import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
-          import android.webkit.WebResourceError;
           import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
-          import android.widget.Button;
-          import android.widget.FrameLayout;
-          import android.widget.Toast;
 
+          import java.io.InputStream;
           import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
 
           public class MainActivity extends Activity {
-              static final String HOME = "https://claude.ai/artifact/TMRjpyfJVvVcqix5sxKDkZ";
+              static final String HOST = "armadio.app";
+              static final String HOME = "https://" + HOST + "/index.html";
               static final int REQ_FILE = 1;
 
               WebView web;
-              Button loginBtn;
               ValueCallback<Uri[]> fileCb;
               Uri camUri;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  FrameLayout root = new FrameLayout(this);
                   web = new WebView(this);
-                  root.addView(web, new FrameLayout.LayoutParams(-1, -1));
-
-                  loginBtn = new Button(this);
-                  loginBtn.setText("Incolla il link di accesso dall'email");
-                  loginBtn.setAllCaps(false);
-                  loginBtn.setTextColor(Color.WHITE);
-                  loginBtn.setTextSize(16);
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(0xFFD6245E);
-                  bg.setCornerRadius(dp(18));
-                  loginBtn.setBackground(bg);
-                  loginBtn.setPadding(dp(20), dp(12), dp(20), dp(12));
-                  loginBtn.setElevation(dp(6));
-                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-                  lp.bottomMargin = dp(28);
-                  root.addView(loginBtn, lp);
-                  loginBtn.setVisibility(View.GONE);
-                  loginBtn.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) { pasteLoginLink(); }
-                  });
-                  setContentView(root);
+                  setContentView(web);
 
                   WebSettings s = web.getSettings();
                   s.setJavaScriptEnabled(true);
                   s.setDomStorageEnabled(true);
                   s.setDatabaseEnabled(true);
-                  s.setMediaPlaybackRequiresUserGesture(false);
                   s.setAllowFileAccess(false);
-                  s.setUserAgentString(s.getUserAgentString() + " ArmadioApp/1.0");
-
-                  CookieManager cm = CookieManager.getInstance();
-                  cm.setAcceptCookie(true);
-                  cm.setAcceptThirdPartyCookies(web, true);
+                  s.setAllowContentAccess(true);
+                  s.setUserAgentString(s.getUserAgentString() + " ArmadioApp/2.0");
+                  web.addJavascriptInterface(new Bridge(), "Android");
 
                   web.setWebViewClient(new WebViewClient() {
                       @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (!HOST.equals(u.getHost())) return null;
+                          String path = u.getPath() == null || u.getPath().equals("/") ? "index.html" : u.getPath().substring(1);
+                          try {
+                              InputStream in = getAssets().open(path);
+                              String mime = path.endsWith(".html") ? "text/html" : path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "application/octet-stream";
+                              return new WebResourceResponse(mime, "utf-8", in);
+                          } catch (Exception e) {
+                              return new WebResourceResponse("text/plain", "utf-8", 404, "Not found", null, null);
+                          }
+                      }
+
+                      @Override
                       public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                           Uri u = r.getUrl();
-                          String scheme = u.getScheme() == null ? "" : u.getScheme();
-                          String host = u.getHost() == null ? "" : u.getHost();
-                          if (scheme.equals("https") && (host.equals("claude.ai") || host.endsWith(".claude.ai")
-                                  || host.endsWith("anthropic.com") || host.endsWith("claudeusercontent.com")))
-                              return false;
-                          if (!r.isForMainFrame()) return false;
+                          if (HOST.equals(u.getHost())) return false;
                           try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception e) { }
                           return true;
-                      }
-
-                      @Override
-                      public void doUpdateVisitedHistory(WebView v, String url, boolean reload) { updateLogin(url); }
-
-                      @Override
-                      public void onPageFinished(WebView v, String url) {
-                          updateLogin(url);
-                          CookieManager.getInstance().flush();
-                      }
-
-                      @Override
-                      public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                          if (!r.isForMainFrame()) return;
-                          v.loadDataWithBaseURL(null,
-                              "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
-                              + "<body style='font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:90vh;text-align:center;color:#1c1218;padding:24px'>"
-                              + "<h2>Sei offline</h2><p>L'armadio ha bisogno di internet. Controlla la connessione e riprova.</p>"
-                              + "<a href='" + HOME + "' style='background:#D6245E;color:#fff;padding:14px 24px;border-radius:16px;text-decoration:none;font-weight:bold'>Riprova</a></body></html>",
-                              "text/html", "utf-8", null);
                       }
                   });
 
                   web.setWebChromeClient(new WebChromeClient() {
                       @Override
                       public boolean onShowFileChooser(WebView w, ValueCallback<Uri[]> cb, FileChooserParams p) {
-                          return openChooser(cb);
-                      }
-                  });
-
-                  web.setDownloadListener(new DownloadListener() {
-                      public void onDownloadStart(String url, String ua, String cd, String mime, long len) {
-                          if (url.startsWith("data:image")) saveDataUrl(url);
-                          else if (url.startsWith("http")) {
-                              try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception e) { }
-                          } else toast("Tieni premuto sull'immagine per salvarla");
-                      }
-                  });
-
-                  web.setOnLongClickListener(new View.OnLongClickListener() {
-                      public boolean onLongClick(View v) {
-                          WebView.HitTestResult h = web.getHitTestResult();
-                          int t = h.getType();
-                          if (t == WebView.HitTestResult.IMAGE_TYPE || t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
-                              String x = h.getExtra();
-                              if (x != null && x.startsWith("data:image")) { saveDataUrl(x); return true; }
-                          }
-                          return false;
+                          boolean images = true;
+                          String[] types = p.getAcceptTypes();
+                          if (types != null) for (String t : types) if (t != null && (t.contains("json") || t.equals(".json"))) images = false;
+                          return openChooser(cb, images);
                       }
                   });
 
                   if (state != null) web.restoreState(state);
-                  else load(getIntent());
+                  else web.loadUrl(HOME);
               }
 
-              int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-              void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
-
-              void load(Intent i) {
-                  Uri d = i == null ? null : i.getData();
-                  web.loadUrl(d != null && "claude.ai".equals(d.getHost()) ? d.toString() : HOME);
-              }
-
-              @Override
-              protected void onNewIntent(Intent i) {
-                  super.onNewIntent(i);
-                  if (i.getData() != null) load(i);
-              }
-
-              void updateLogin(String url) {
-                  boolean show = url != null && url.contains("claude.ai/login");
-                  loginBtn.setVisibility(show ? View.VISIBLE : View.GONE);
-              }
-
-              void pasteLoginLink() {
-                  ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                  String t = "";
-                  if (cb != null && cb.hasPrimaryClip()) {
-                      ClipData c = cb.getPrimaryClip();
-                      if (c != null && c.getItemCount() > 0) {
-                          CharSequence s = c.getItemAt(0).coerceToText(this);
-                          if (s != null) t = s.toString().trim();
+              class Bridge {
+                  @JavascriptInterface
+                  public boolean saveImage(String dataUrl, String name) {
+                      try {
+                          int comma = dataUrl.indexOf(',');
+                          String mime = dataUrl.substring(5, comma).split(";")[0];
+                          byte[] bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+                          ContentValues cv = new ContentValues();
+                          cv.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                          cv.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                          cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Armadio");
+                          Uri u = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                          OutputStream o = getContentResolver().openOutputStream(u);
+                          o.write(bytes);
+                          o.close();
+                          return true;
+                      } catch (Exception e) {
+                          return false;
                       }
                   }
-                  if (t.startsWith("https://claude.ai/")) web.loadUrl(t);
-                  else toast("Prima copia il link di accesso dall'email di Claude");
+
+                  @JavascriptInterface
+                  public boolean saveFile(String text, String name) {
+                      try {
+                          ContentValues cv = new ContentValues();
+                          cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                          cv.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+                          Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                          OutputStream o = getContentResolver().openOutputStream(u);
+                          o.write(text.getBytes(StandardCharsets.UTF_8));
+                          o.close();
+                          return true;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
               }
 
-              boolean openChooser(ValueCallback<Uri[]> cb) {
+              boolean openChooser(ValueCallback<Uri[]> cb, boolean images) {
                   if (fileCb != null) fileCb.onReceiveValue(null);
                   fileCb = cb;
                   Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
                   pick.addCategory(Intent.CATEGORY_OPENABLE);
-                  pick.setType("image/*");
-                  Intent chooser = Intent.createChooser(pick, "Foto del capo");
+                  pick.setType(images ? "image/*" : "*/*");
+                  Intent chooser = Intent.createChooser(pick, images ? "Foto del capo" : "Scegli il backup");
                   camUri = null;
-                  try {
-                      ContentValues cv = new ContentValues();
-                      cv.put(MediaStore.Images.Media.DISPLAY_NAME, "armadio_" + System.currentTimeMillis() + ".jpg");
-                      cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-                      cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Armadio");
-                      camUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-                      Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-                      cam.putExtra(MediaStore.EXTRA_OUTPUT, camUri);
-                      cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                      chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{cam});
-                  } catch (Exception e) {
-                      dropCam();
+                  if (images) {
+                      try {
+                          ContentValues cv = new ContentValues();
+                          cv.put(MediaStore.Images.Media.DISPLAY_NAME, "armadio_" + System.currentTimeMillis() + ".jpg");
+                          cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                          cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Armadio");
+                          camUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                          Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                          cam.putExtra(MediaStore.EXTRA_OUTPUT, camUri);
+                          cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{cam});
+                      } catch (Exception e) {
+                          dropCam();
+                      }
                   }
                   try {
                       startActivityForResult(chooser, REQ_FILE);
@@ -314,37 +274,10 @@ jobs:
                   fileCb = null;
               }
 
-              void saveDataUrl(String url) {
-                  try {
-                      int comma = url.indexOf(',');
-                      String meta = url.substring(5, comma);
-                      String mime = meta.split(";")[0];
-                      byte[] bytes = Base64.decode(url.substring(comma + 1), Base64.DEFAULT);
-                      String ext = mime.contains("jpeg") ? ".jpg" : ".png";
-                      ContentValues cv = new ContentValues();
-                      cv.put(MediaStore.Images.Media.DISPLAY_NAME, "outfit_" + System.currentTimeMillis() + ext);
-                      cv.put(MediaStore.Images.Media.MIME_TYPE, mime);
-                      cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Armadio");
-                      Uri u = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-                      OutputStream o = getContentResolver().openOutputStream(u);
-                      o.write(bytes);
-                      o.close();
-                      toast("Immagine salvata in Galleria, album Armadio");
-                  } catch (Exception e) {
-                      toast("Non sono riuscito a salvare l'immagine");
-                  }
-              }
-
               @Override
               protected void onSaveInstanceState(Bundle out) {
                   super.onSaveInstanceState(out);
                   web.saveState(out);
-              }
-
-              @Override
-              protected void onPause() {
-                  super.onPause();
-                  CookieManager.getInstance().flush();
               }
 
               @Override
@@ -416,6 +349,7 @@ jobs:
               <monochrome android:drawable="@drawable/ic_fg" />
           </adaptive-icon>
           XEOFX
+          mkdir -p app/src/main/assets && cp index.html app/src/main/assets/index.html
       - name: Crea l'APK
         run: gradle assembleDebug --no-daemon && cp app/build/outputs/apk/debug/app-debug.apk Armadio.apk
       - name: Pubblica l'APK
